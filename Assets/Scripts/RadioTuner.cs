@@ -6,19 +6,22 @@ using Minis;
 using UnityEngine.Serialization;
 
 /// <summary>
-/// Gra "stare radio": dwoma pokrętłami szukamy ukrytej stacji.
+/// Gra "stare radio" – wyłącznie dźwiękowa, nic nie jest rysowane na ekranie.
 ///
-///  Pokrętło 1 – CZĘSTOTLIWOŚĆ: decyduje, czy stację w ogóle słychać (szum vs. sygnał).
-///               W pobliżu stacji słychać gwizd interferencji – im bliżej, tym niższy.
-///  Pokrętło 2 – PRZESTER: daleko od celu stacja jest przesterowana i "pokruszona",
-///               na celu gra czysto.
+/// Przebieg rundy:
+///  1. BEEPY      – radio milknie, słychać losową liczbę beepów (1–8). Zapamiętaj ją.
+///  2. SZUKANIE   – dwoma pokrętłami szukasz ukrytej stacji:
+///                  Pokrętło 1 – CZĘSTOTLIWOŚĆ: czy stację w ogóle słychać (szum vs. sygnał),
+///                               w pobliżu słychać gwizd – im bliżej, tym niższy.
+///                  Pokrętło 2 – PRZESTER: daleko od celu stacja jest przesterowana,
+///                               na celu gra czysto.
+///                  Utrzymaj oba pokrętła na celu przez `lockHoldTime` s → dźwięk "złapano".
+///  3. ODPOWIEDŹ  – naciśnij przycisk o numerze równym liczbie beepów (1–8).
+///                  Dobrze → poziom zaliczony, nowa runda. Źle → dźwięk błędu.
 ///
-/// Gdy oba pokrętła są wystarczająco blisko celu przez `lockHoldTime` sekund,
-/// stacja zostaje "złapana", gra odtwarza sygnał sukcesu i losuje kolejną stację
-/// (z coraz mniejszą tolerancją).
-///
-/// Bez MIDI: strzałki ←/→ = częstotliwość, ↓/↑ = przester, Spacja/N = nowa stacja,
-/// Gra jest wyłącznie dźwiękowa – nic nie jest rysowane na ekranie.
+/// Bez MIDI: strzałki ←/→ = częstotliwość, ↓/↑ = przester, klawisze 1–8 = przyciski,
+/// R = powtórz beepy, Spacja = nowa runda.
+/// ENTER = start; kolejny ENTER = stop + reset (cisza); następny ENTER = start od poziomu 1.
 /// </summary>
 [RequireComponent(typeof(AudioSource))]
 public class RadioTuner : MonoBehaviour
@@ -37,8 +40,12 @@ public class RadioTuner : MonoBehaviour
     [Tooltip("Ile zmienia się pozycja za jeden 'klik' enkodera (tylko tryb względny).")]
     public float relativeStep = 0.004f;
 
-    [Tooltip("Pad (dowolna nuta) = pomiń stację i wylosuj nową.")]
-    public bool padSkipsStation = true;
+    [Header("MIDI – przyciski odpowiedzi 1–8")]
+    [Tooltip("Numery nut (Note On) przycisków 1..8. -1 = nieużywany. Sprawdź numery skryptem CallbackTest ([PAD ON] Numer nuty).")]
+    public int[] answerNotes = { 36, 37, 38, 39, 40, 41, 42, 43 };
+
+    [Tooltip("Jeśli przyciski wysyłają CC zamiast nut: numery CC przycisków 1..8. -1 = nieużywany.")]
+    public int[] answerCCs = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
     [Header("Klawiatura (test bez MIDI)")]
     [Tooltip("Zmiana pozycji pokrętła na sekundę przy trzymaniu strzałki.")]
@@ -64,8 +71,22 @@ public class RadioTuner : MonoBehaviour
     [Tooltip("Ile sekund trzeba utrzymać dostrojenie.")]
     public float lockHoldTime = 1.5f;
 
-    [Tooltip("Ile sekund słuchamy złapanej stacji przed kolejną.")]
-    public float celebrateTime = 4f;
+    [Tooltip("Pauza po poprawnej odpowiedzi przed nową rundą (s).")]
+    [FormerlySerializedAs("celebrateTime")]
+    public float celebrateTime = 2.5f;
+
+    [Header("Beepy")]
+    [Range(1, 8)] public int minBeeps = 1;
+    [Range(1, 8)] public int maxBeeps = 8;
+
+    [Tooltip("Odstęp między beepami (s).")]
+    public float beepInterval = 0.45f;
+
+    [Tooltip("Częstotliwość beepa (Hz).")]
+    public float beepPitch = 1000f;
+
+    [Tooltip("Zła odpowiedź = od razu nowa runda (nowa liczba beepów). Odznacz, żeby można było próbować dalej.")]
+    public bool newRoundOnWrong = true;
 
     [Header("Dźwięk")]
     [Range(0f, 1f)] public float masterVolume = 0.6f;
@@ -77,30 +98,42 @@ public class RadioTuner : MonoBehaviour
     [Tooltip("Wypisuj pozycję celu w konsoli przy każdej nowej stacji.")]
     public bool logTarget = false;
 
+    [Tooltip("Wypisuj w konsoli cyfrę (przycisk 1–8), którą trzeba nacisnąć, żeby zaliczyć rundę.")]
+    public bool logAnswer = true;
+
     // ---------- stan gry (wątek główny) ----------
     float _knobA = 0.5f, _knobB = 0.5f;
     float _prevKnobA = 0.5f, _prevKnobB = 0.5f;
     float _targetA, _targetB;
     float _holdTimer;
     int _level = 1;
-    bool _celebrating;
-    bool _warnedNoKeyboard;
+    int _beepCount;
+    bool _warnedNoKeyboard, _replayingBeeps;
+    Coroutine _roundRoutine;
+    readonly Dictionary<int, bool> _ccPressed = new Dictionary<int, bool>();
+
+    enum Phase { Idle, Beeping, Searching, AwaitAnswer, Feedback }
+    Phase _phase = Phase.Idle;
+
+    enum Sfx { None = 0, Beep = 1, Found = 2, Correct = 3, Wrong = 4 }
     AudioSource _source;
     readonly HashSet<MidiDevice> _devices = new HashSet<MidiDevice>();
 
     // ---------- parametry przekazywane do wątku audio ----------
-    volatile float _tStation, _tNoise, _tDist = 1f, _tWhistleAmp, _tWhistleFreq = 1000f, _tNoiseColor = 0.3f, _tMove;
-    volatile bool _chimeTrigger, _useClip, _resetSynth;
+    volatile float _tStation, _tNoise, _tDist = 1f, _tWhistleAmp, _tWhistleFreq = 1000f, _tNoiseColor = 0.3f, _tMove, _tRadio;
+    volatile bool _sfxTrigger, _useClip, _resetSynth;
+    volatile int _sfxKind;
     volatile Station _station;
 
     // ---------- stan wątku audio ----------
     int _sampleRate;
-    float _sStation, _sNoise, _sDist = 1f, _sWhistleAmp, _sWhistleFreq = 1000f, _sNoiseColor = 0.3f, _sMove;
+    float _sStation, _sNoise, _sDist = 1f, _sWhistleAmp, _sWhistleFreq = 1000f, _sNoiseColor = 0.3f, _sMove, _sRadio;
+    int _playingSfx;
     float _lp1, _lp2, _hp, _noiseLp, _crackle, _heldSample;
     int _holdCounter;
     float _whistlePhase, _melPhase, _bassPhase;
     long _synthSample;
-    float _chimeT = 10f;
+    float _sfxT = 10f;
     System.Random _rng = new System.Random();
 
     class Station
@@ -126,7 +159,43 @@ public class RadioTuner : MonoBehaviour
 
     void Start()
     {
-        NewStation();
+        _phase = Phase.Idle;
+        _tRadio = 0f;
+        Debug.Log("[Radio] Naciśnij Enter, żeby zacząć.");
+    }
+
+    // Enter przełącza: wyłączona → START, włączona → STOP + reset (cisza, czeka na Enter).
+    void ToggleGame()
+    {
+        if (_phase == Phase.Idle) StartGame();
+        else StopGame();
+    }
+
+    void StartGame()
+    {
+        ResetState();
+        Debug.Log("[Radio] START – poziom 1.");
+        StartRound();
+    }
+
+    void StopGame()
+    {
+        ResetState();
+        _phase = Phase.Idle;
+        _source.Stop();
+        Debug.Log("[Radio] STOP – gra zresetowana. Naciśnij Enter, żeby zacząć od nowa.");
+    }
+
+    void ResetState()
+    {
+        StopAllCoroutines();
+        _roundRoutine = null;
+        _replayingBeeps = false;
+        _ccPressed.Clear();
+        _level = 1;
+        _holdTimer = 0f;
+        _tRadio = 0f;
+        _playingSfx = 0;
     }
 
     void OnEnable()
@@ -176,6 +245,17 @@ public class RadioTuner : MonoBehaviour
     {
         int n = cc.controlNumber;
 
+        // Przycisk odpowiedzi wysyłający CC – reagujemy na moment wciśnięcia.
+        int answerIndex = System.Array.IndexOf(answerCCs, n);
+        if (answerIndex >= 0)
+        {
+            bool pressed = value > 0.5f;
+            _ccPressed.TryGetValue(n, out bool wasPressed);
+            _ccPressed[n] = pressed;
+            if (pressed && !wasPressed) Answer(answerIndex + 1);
+            return;
+        }
+
         // Tryb nauki: pierwsze ruszone pokrętło = częstotliwość, drugie = przester.
         if (frequencyCC < 0)
         {
@@ -203,11 +283,9 @@ public class RadioTuner : MonoBehaviour
 
     void OnNoteOn(MidiNoteControl note, float velocity)
     {
-        if (padSkipsStation && !_celebrating)
-        {
-            Debug.Log("[Radio] Pominięto stację.");
-            NewStation();
-        }
+        int index = System.Array.IndexOf(answerNotes, note.noteNumber);
+        if (index >= 0) Answer(index + 1);
+        else Debug.Log($"[Radio] Nuta {note.noteNumber} nie jest przypisana do żadnego przycisku 1–8.");
     }
 
     // =====================================================================
@@ -252,12 +330,12 @@ public class RadioTuner : MonoBehaviour
         _tWhistleAmp = inBand && dA > tol ? 0.06f * presence * (1f - presence) * 4f : 0f;
 
         // Sprawdzenie dostrojenia
-        if (!_celebrating)
+        if (_phase == Phase.Searching)
         {
             if (dA < tol && dB < tol * 2f)
             {
                 _holdTimer += Time.deltaTime;
-                if (_holdTimer >= lockHoldTime) StartCoroutine(StationFound());
+                if (_holdTimer >= lockHoldTime) StationFound();
             }
             else
             {
@@ -276,7 +354,13 @@ public class RadioTuner : MonoBehaviour
             return;
         }
 
-        if (kb.anyKey.wasPressedThisFrame) Debug.Log("[Radio] Klawiatura działa – wciśnięto klawisz.");
+        if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
+        {
+            ToggleGame();
+            return;
+        }
+
+        if (_phase == Phase.Idle) return;
 
         float step = keyboardSpeed * Time.deltaTime;
         if (kb.shiftKey.isPressed) step *= 0.2f; // precyzyjnie
@@ -291,21 +375,112 @@ public class RadioTuner : MonoBehaviour
         if (kb.upArrowKey.wasReleasedThisFrame || kb.downArrowKey.wasReleasedThisFrame)
             Debug.Log($"[Radio] Przester: {_knobB:F3}");
 
-        if (!_celebrating && (kb.spaceKey.wasPressedThisFrame || kb.nKey.wasPressedThisFrame))
-            NewStation();
+        // Przyciski 1–8 (rząd cyfr i klawiatura numeryczna)
+        for (int i = 0; i < 8; i++)
+        {
+            if (kb[Key.Digit1 + i].wasPressedThisFrame || kb[Key.Numpad1 + i].wasPressedThisFrame)
+                Answer(i + 1);
+        }
+
+        if (kb.rKey.wasPressedThisFrame && !_replayingBeeps && (_phase == Phase.Searching || _phase == Phase.AwaitAnswer))
+            StartCoroutine(ReplayBeeps());
+
+        if (kb.spaceKey.wasPressedThisFrame && _phase != Phase.Beeping)
+            StartRound();
     }
 
-    IEnumerator StationFound()
+    // =====================================================================
+    // Rundy
+    // =====================================================================
+
+    void StartRound()
     {
-        _celebrating = true;
-        _chimeTrigger = true;
-        Debug.Log($"[Radio] Złapano stację! Poziom {_level} ukończony.");
+        if (_roundRoutine != null) StopCoroutine(_roundRoutine);
+        _roundRoutine = StartCoroutine(RoundIntro());
+    }
 
-        yield return new WaitForSeconds(celebrateTime);
-
-        _level++;
-        _celebrating = false;
+    IEnumerator RoundIntro()
+    {
+        _phase = Phase.Beeping;
+        _beepCount = Random.Range(Mathf.Clamp(minBeeps, 1, 8), Mathf.Clamp(maxBeeps, 1, 8) + 1);
         NewStation();
+        Debug.Log($"[Radio] Runda {_level} – start.");
+        if (logAnswer) Debug.Log($"[DEBUG] Poprawna odpowiedź: {_beepCount}");
+
+        yield return PlayBeeps(_beepCount, true);
+
+        _phase = Phase.Searching;
+        _tRadio = 1f;
+        _roundRoutine = null;
+    }
+
+    // muteRadio = wycisz radio na czas beepów (na starcie rundy).
+    IEnumerator PlayBeeps(int count, bool muteRadio)
+    {
+        if (muteRadio) _tRadio = 0f;
+        yield return new WaitForSeconds(0.6f);
+
+        for (int i = 0; i < count; i++)
+        {
+            PlaySfx(Sfx.Beep);
+            yield return new WaitForSeconds(beepInterval);
+        }
+
+        yield return new WaitForSeconds(0.5f);
+    }
+
+    IEnumerator ReplayBeeps()
+    {
+        _replayingBeeps = true;
+        yield return PlayBeeps(_beepCount, false);
+        _replayingBeeps = false;
+    }
+
+    void StationFound()
+    {
+        _phase = Phase.AwaitAnswer;
+        PlaySfx(Sfx.Found);
+        Debug.Log("[Radio] Złapano stację! Naciśnij przycisk z liczbą beepów (1–8).");
+        if (logAnswer) Debug.Log($"[DEBUG] Wpisz: {_beepCount}");
+    }
+
+    void Answer(int button)
+    {
+        if (_phase != Phase.AwaitAnswer)
+        {
+            Debug.Log(_phase == Phase.Idle
+                ? "[Radio] Gra nie wystartowała – naciśnij Enter."
+                : $"[Radio] Przycisk {button} – najpierw znajdź stację.");
+            return;
+        }
+
+        if (button == _beepCount)
+        {
+            PlaySfx(Sfx.Correct);
+            Debug.Log($"[Radio] Dobrze ({button})! Poziom {_level} zaliczony.");
+            _level++;
+            _roundRoutine = StartCoroutine(NextRoundAfter(celebrateTime));
+        }
+        else
+        {
+            PlaySfx(Sfx.Wrong);
+            Debug.Log($"[Radio] Źle – naciśnięto {button}, było {_beepCount}.");
+            if (newRoundOnWrong) _roundRoutine = StartCoroutine(NextRoundAfter(1.5f));
+        }
+    }
+
+    IEnumerator NextRoundAfter(float seconds)
+    {
+        _phase = Phase.Feedback;
+        yield return new WaitForSeconds(seconds);
+        _roundRoutine = null;
+        StartRound();
+    }
+
+    void PlaySfx(Sfx kind)
+    {
+        _sfxKind = (int)kind;
+        _sfxTrigger = true;
     }
 
     float CurrentTolerance()
@@ -409,6 +584,7 @@ public class RadioTuner : MonoBehaviour
             _sWhistleFreq += (_tWhistleFreq - _sWhistleFreq) * smooth;
             _sNoiseColor += (_tNoiseColor - _sNoiseColor) * smooth;
             _sMove += (_tMove - _sMove) * smooth * 4f;
+            _sRadio += (_tRadio - _sRadio) * smooth;
 
             // --- sygnał stacji ---
             float signal;
@@ -446,7 +622,7 @@ public class RadioTuner : MonoBehaviour
             if (_whistlePhase > 1f) _whistlePhase -= 1f;
             float whistle = Mathf.Sin(2f * Mathf.PI * _whistlePhase) * _sWhistleAmp;
 
-            float mix = (signal * _sStation + noise + whistle) * masterVolume + Chime(sr) * 0.35f;
+            float mix = (signal * _sStation + noise + whistle) * _sRadio * masterVolume + SfxSample(sr) * 0.35f;
             mix = Mathf.Clamp(mix, -1f, 1f);
 
             for (int c = 0; c < channels; c++) data[i + c] = mix;
@@ -509,17 +685,55 @@ public class RadioTuner : MonoBehaviour
         }
     }
 
-    float Chime(float sr)
+    // Efekty: beep, "złapano stację", dobra odpowiedź, zła odpowiedź.
+    float SfxSample(float sr)
     {
-        if (_chimeTrigger) { _chimeTrigger = false; _chimeT = 0f; }
-        if (_chimeT > 1.5f) return 0f;
+        if (_sfxTrigger) { _sfxTrigger = false; _playingSfx = _sfxKind; _sfxT = 0f; }
+        if (_playingSfx == 0) return 0f;
 
-        float t = _chimeT;
-        _chimeT += 1f / sr;
+        float t = _sfxT;
+        _sfxT += 1f / sr;
+        float attack = Mathf.Min(1f, t * 400f);
+        const float TwoPi = 2f * Mathf.PI;
 
-        float a = Mathf.Sin(2f * Mathf.PI * 880f * t) * Mathf.Exp(-t * 5f);
-        float b = t > 0.15f ? Mathf.Sin(2f * Mathf.PI * 1318.5f * t) * Mathf.Exp(-(t - 0.15f) * 4f) : 0f;
-        float c = t > 0.30f ? Mathf.Sin(2f * Mathf.PI * 1760f * t) * Mathf.Exp(-(t - 0.30f) * 3f) : 0f;
-        return (a + b + c) * Mathf.Min(1f, t * 400f);
+        switch ((Sfx)_playingSfx)
+        {
+            case Sfx.Beep:
+            {
+                const float len = 0.15f;
+                if (t > len) { _playingSfx = 0; return 0f; }
+                float release = Mathf.Clamp01((len - t) * 200f);
+                return Mathf.Sin(TwoPi * beepPitch * t) * attack * release * 1.4f;
+            }
+
+            case Sfx.Found: // dwa krótkie, wznoszące się tony
+            {
+                if (t > 0.6f) { _playingSfx = 0; return 0f; }
+                float a = Mathf.Sin(TwoPi * 660f * t) * Mathf.Exp(-t * 8f);
+                float b = t > 0.12f ? Mathf.Sin(TwoPi * 990f * t) * Mathf.Exp(-(t - 0.12f) * 8f) : 0f;
+                return (a + b) * attack;
+            }
+
+            case Sfx.Correct: // trzy wznoszące się tony
+            {
+                if (t > 1.5f) { _playingSfx = 0; return 0f; }
+                float a = Mathf.Sin(TwoPi * 880f * t) * Mathf.Exp(-t * 5f);
+                float b = t > 0.15f ? Mathf.Sin(TwoPi * 1318.5f * t) * Mathf.Exp(-(t - 0.15f) * 4f) : 0f;
+                float c = t > 0.30f ? Mathf.Sin(TwoPi * 1760f * t) * Mathf.Exp(-(t - 0.30f) * 3f) : 0f;
+                return (a + b + c) * attack;
+            }
+
+            case Sfx.Wrong: // dwa niskie, brzęczące tony
+            {
+                if (t > 0.6f) { _playingSfx = 0; return 0f; }
+                bool gap = t > 0.22f && t < 0.3f;
+                float f = t < 0.26f ? 180f : 140f;
+                float buzz = (float)System.Math.Tanh(4.0 * Mathf.Sin(TwoPi * f * t)) * 0.6f;
+                return gap ? 0f : buzz * attack * Mathf.Clamp01((0.6f - t) * 20f);
+            }
+        }
+
+        _playingSfx = 0;
+        return 0f;
     }
 }
