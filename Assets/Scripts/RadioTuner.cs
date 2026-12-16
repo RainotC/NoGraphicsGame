@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Events;
 using UnityEngine.InputSystem;
 using Minis;
 using UnityEngine.Serialization;
@@ -8,9 +9,14 @@ using UnityEngine.Serialization;
 [RequireComponent(typeof(AudioSource))]
 public class RadioTuner : MonoBehaviour
 {
-    [Header("Integracja z innym skryptem (kolejność startu)")]
+    [Header("Integracja z MidiRandomButtonGame")]
     [Tooltip("Jeśli zaznaczone, radio nie uruchomi się samo w Start() – poczeka na wywołanie StartRadio().")]
     public bool waitForExternalStart = true;
+
+    [Tooltip("Jeśli zaznaczone, po złapaniu stacji radio czeka na wciśnięcie przycisku MIDI zamiast samo przeskakiwać do kolejnej stacji.")]
+    public bool waitForExternalAdvance = true;
+
+    public UnityEvent onStationLocked;
 
     [Header("MIDI – pokrętła")]
     [Tooltip("Numer CC pokrętła częstotliwości. -1 = tryb nauki (pierwsze ruszone pokrętło).")]
@@ -53,7 +59,7 @@ public class RadioTuner : MonoBehaviour
     [Tooltip("Ile sekund trzeba utrzymać dostrojenie.")]
     public float lockHoldTime = 1.5f;
 
-    [Tooltip("Ile sekund słuchamy złapanej stacji przed kolejną.")]
+    [Tooltip("Ile sekund słuchamy złapanej stacji przed kolejną (tylko gdy Wait For External Advance = false).")]
     public float celebrateTime = 4f;
 
     [Header("Dźwięk")]
@@ -73,9 +79,10 @@ public class RadioTuner : MonoBehaviour
     float _holdTimer;
     int _level = 1;
     bool _celebrating;
+    bool _stationLocked;
     bool _warnedNoKeyboard;
     bool _isActive;
-    bool _hasStartedOnce;
+    bool _hasPreparedStation;
     AudioSource _source;
     readonly HashSet<MidiDevice> _devices = new HashSet<MidiDevice>();
 
@@ -93,6 +100,8 @@ public class RadioTuner : MonoBehaviour
     long _synthSample;
     float _chimeT = 10f;
     System.Random _rng = new System.Random();
+
+    public bool IsStationLocked => _stationLocked;
 
     class Station
     {
@@ -139,21 +148,76 @@ public class RadioTuner : MonoBehaviour
     }
 
     // =====================================================================
-    // Sterowanie startem/zatrzymaniem z zewnątrz
+    // Sterowanie z zewnątrz (Start / Pauza / Nowa runda)
     // =====================================================================
+
+    public void PrepareNewStation(bool advanceLevel)
+    {
+        StopRadio();
+
+        if (advanceLevel)
+            _level++;
+
+        _stationLocked = false;
+        _celebrating = false;
+        _holdTimer = 0f;
+        _hasPreparedStation = true;
+
+        _targetA = RandomAwayFrom(_knobA, 0.3f);
+        _targetB = RandomAwayFrom(_knobB, 0.2f);
+        if (logTarget) Debug.Log($"[Radio] Poziom {_level} | Cel: częstotliwość {_targetA:F3}, przester {_targetB:F3}");
+
+        if (stationClips != null && stationClips.Length > 0)
+        {
+            _useClip = true;
+            _source.clip = stationClips[Random.Range(0, stationClips.Length)];
+            _source.time = Random.Range(0f, _source.clip.length * 0.5f);
+        }
+        else
+        {
+            _useClip = false;
+            _source.clip = null;
+            _station = GenerateStation();
+            _resetSynth = true;
+        }
+    }
 
     public void StartRadio()
     {
         _isActive = true;
 
-        if (!_hasStartedOnce)
-        {
-            _hasStartedOnce = true;
-            NewStation();
-        }
-        else if (_source != null && !_source.isPlaying)
-        {
+        if (!_hasPreparedStation)
+            PrepareNewStation(false);
+
+        if (_source != null && !_source.isPlaying)
             _source.Play();
+    }
+
+    public void PauseRadio()
+    {
+        _isActive = false;
+
+        if (_source != null && _source.isPlaying)
+        {
+            if (_useClip) _source.Pause();
+            else _source.Stop();
+        }
+    }
+
+    public void ResumeRadio()
+    {
+        _isActive = true;
+
+        if (!_hasPreparedStation)
+        {
+            StartRadio();
+            return;
+        }
+
+        if (_source != null && !_source.isPlaying)
+        {
+            if (_useClip) _source.UnPause();
+            else _source.Play();
         }
     }
 
@@ -195,9 +259,10 @@ public class RadioTuner : MonoBehaviour
 
     void OnControlChange(MidiValueControl cc, float value)
     {
+        if (!_isActive) return;
+
         int n = cc.controlNumber;
 
-        // Tryb nauki: pierwsze ruszone pokrętło = częstotliwość, drugie = przester.
         if (frequencyCC < 0)
         {
             frequencyCC = n;
@@ -243,8 +308,8 @@ public class RadioTuner : MonoBehaviour
 
         HandleKeyboard();
 
-        float dA = Mathf.Abs(_knobA - _targetA);
-        float dB = Mathf.Abs(_knobB - _targetB);
+        float dA = _stationLocked ? 0f : Mathf.Abs(_knobA - _targetA);
+        float dB = _stationLocked ? 0f : Mathf.Abs(_knobB - _targetB);
 
         float presence = SmoothStep01(1f - dA / frequencyWidth);
         float clarity = SmoothStep01(1f - dB / distortionWidth);
@@ -260,7 +325,7 @@ public class RadioTuner : MonoBehaviour
         float knobSpeed = (Mathf.Abs(_knobA - _prevKnobA) + Mathf.Abs(_knobB - _prevKnobB)) / dt;
         _prevKnobA = _knobA;
         _prevKnobB = _knobB;
-        _tMove = Mathf.Clamp01(knobSpeed * 6f);
+        _tMove = _stationLocked ? 0f : Mathf.Clamp01(knobSpeed * 6f);
 
         _tDist = 1f - clarity;
 
@@ -269,18 +334,38 @@ public class RadioTuner : MonoBehaviour
         _tWhistleFreq = Mathf.Lerp(60f, 2500f, Mathf.Clamp01(dA / frequencyWidth));
         _tWhistleAmp = inBand && dA > tol ? 0.06f * presence * (1f - presence) * 4f : 0f;
 
-        if (!_celebrating)
+        if (!_celebrating && !_stationLocked)
         {
             if (dA < tol && dB < tol * 2f)
             {
                 _holdTimer += Time.deltaTime;
-                if (_holdTimer >= lockHoldTime) StartCoroutine(StationFound());
+                if (_holdTimer >= lockHoldTime)
+                    LockStation();
             }
             else
             {
                 _holdTimer = Mathf.Max(0f, _holdTimer - Time.deltaTime * 2f);
             }
         }
+    }
+
+    void LockStation()
+    {
+        _stationLocked = true;
+        _celebrating = true;
+        _chimeTrigger = true;
+        Debug.Log($"[Radio] Złapano stację! Poziom {_level} dostrojony – przyciski MIDI odblokowane.");
+        onStationLocked?.Invoke();
+
+        if (!waitForExternalAdvance)
+            StartCoroutine(AutoAdvanceRoutine());
+    }
+
+    IEnumerator AutoAdvanceRoutine()
+    {
+        yield return new WaitForSeconds(celebrateTime);
+        PrepareNewStation(true);
+        StartRadio();
     }
 
     void HandleKeyboard()
@@ -292,8 +377,6 @@ public class RadioTuner : MonoBehaviour
             _warnedNoKeyboard = true;
             return;
         }
-
-        if (kb.anyKey.wasPressedThisFrame) Debug.Log("[Radio] Klawiatura działa – wciśnięto klawisz.");
 
         float step = keyboardSpeed * Time.deltaTime;
         if (kb.shiftKey.isPressed) step *= 0.2f;
@@ -312,19 +395,6 @@ public class RadioTuner : MonoBehaviour
             NewStation();
     }
 
-    IEnumerator StationFound()
-    {
-        _celebrating = true;
-        _chimeTrigger = true;
-        Debug.Log($"[Radio] Złapano stację! Poziom {_level} ukończony.");
-
-        yield return new WaitForSeconds(celebrateTime);
-
-        _level++;
-        _celebrating = false;
-        NewStation();
-    }
-
     float CurrentTolerance()
     {
         return Mathf.Max(minLockTolerance, lockTolerance * Mathf.Pow(toleranceShrinkPerLevel, _level - 1));
@@ -332,26 +402,8 @@ public class RadioTuner : MonoBehaviour
 
     public void NewStation()
     {
-        _holdTimer = 0f;
-        _targetA = RandomAwayFrom(_knobA, 0.3f);
-        _targetB = RandomAwayFrom(_knobB, 0.2f);
-        if (logTarget) Debug.Log($"[Radio] Cel: częstotliwość {_targetA:F3}, przester {_targetB:F3}");
-
-        if (stationClips != null && stationClips.Length > 0)
-        {
-            _useClip = true;
-            _source.clip = stationClips[Random.Range(0, stationClips.Length)];
-            _source.time = Random.Range(0f, _source.clip.length * 0.5f);
-        }
-        else
-        {
-            _useClip = false;
-            _source.clip = null;
-            _station = GenerateStation();
-            _resetSynth = true;
-        }
-
-        _source.Play();
+        PrepareNewStation(false);
+        StartRadio();
     }
 
     static float RandomAwayFrom(float current, float minDistance)

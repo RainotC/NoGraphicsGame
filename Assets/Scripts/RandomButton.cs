@@ -1,4 +1,3 @@
-using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Events;
@@ -8,11 +7,19 @@ using Minis;
 [RequireComponent(typeof(AudioSource))]
 public class RandomButton : MonoBehaviour
 {
+    [Header("Start i Pauza gry")]
+    [Tooltip("Klawisz uruchamiający grę oraz przełączający pauzę.")]
+    [SerializeField] private Key startPauseKey = Key.Enter;
+    [SerializeField] private bool alsoAllowNumpadEnter = true;
+
     [Header("Połączenie z RadioTuner (główna pętla)")]
-    [Tooltip("Przeciągnij tu obiekt ze skryptem RadioTuner. Radio włączy się dopiero po zakończeniu wszystkich brzęczeń.")]
+    [Tooltip("Przeciągnij tu obiekt ze skryptem RadioTuner.")]
     [SerializeField] private RadioTuner radioTuner;
     [SerializeField] private bool stopRadioDuringBuzzes = true;
     [SerializeField] private bool stopRadioOnVictory = true;
+
+    [Tooltip("Jeśli zaznaczone, naciśnięcie przycisku MIDI 1-8 jest możliwe dopiero po ustawieniu obu pokręteł w RadioTuner.")]
+    [SerializeField] private bool requireRadioTunedToPressButton = true;
 
     [Header("Mapowanie przycisków 1 - 8 na numery nut MIDI")]
     [Tooltip("Wpisz numery nut (noteNumber), jakie wysyłają Twoje pady od 1 do 8.")]
@@ -37,39 +44,46 @@ public class RandomButton : MonoBehaviour
     [Range(0f, 1f)]
     [SerializeField] private float buzzVolume = 0.5f;
 
-    [Tooltip("Jeśli zaznaczone, gracz musi poczekać, aż skończą się wszystkie brzęczenia.")]
-    [SerializeField] private bool blockInputDuringBuzzes = false;
-
-    [Header("Dźwięki wygranej / pomyłki")]
+    [Header("Dźwięki wygranej / pomyłki / blokady")]
     [SerializeField] private AudioSource audioSource;
     [SerializeField] private AudioClip victoryClip;
     [SerializeField] private AudioClip wrongClip;
+    [SerializeField] private AudioClip lockedClip;
 
     [Header("Przebieg gry")]
     [SerializeField] private bool autoRollNextTarget = true;
     [SerializeField] private float delayBeforeNextTarget = 1.5f;
 
     [Header("Zdarzenia")]
+    public UnityEvent onGameStarted;
+    public UnityEvent onGamePaused;
+    public UnityEvent onGameResumed;
     public UnityEvent<int> onNewTargetRolled;
     public UnityEvent onBuzzesStarted;
     public UnityEvent onBuzzesFinished;
+    public UnityEvent onLockedButtonPressed;
     public UnityEvent onVictory;
     public UnityEvent onWrongButton;
 
     private readonly HashSet<MidiDevice> _registeredDevices = new HashSet<MidiDevice>();
-    private Coroutine _nextRoundCoroutine;
     private AudioClip _buzzClip;
     private float _cachedFrequency;
     private float _cachedDuration;
     private float _cachedVolume;
 
+    private bool _gameStarted;
+    private bool _isPaused;
     private int _remainingBuzzes;
     private int _playedBuzzCount;
     private float _buzzTimer;
     private bool _isPlayingBuzzes;
     private bool _roundCompleted;
+    private bool _waitingForNextRound;
+    private float _nextRoundTimer;
 
     public int TargetButtonNumber => targetButtonNumber;
+    public bool IsGameStarted => _gameStarted;
+    public bool IsPaused => _isPaused;
     public bool IsPlayingBuzzes => _isPlayingBuzzes;
 
     void Awake()
@@ -79,16 +93,17 @@ public class RandomButton : MonoBehaviour
 
         EnsureBuzzClip();
 
-        if (playBuzzOnRoll && stopRadioDuringBuzzes && radioTuner != null)
+        if (radioTuner != null)
         {
             radioTuner.waitForExternalStart = true;
+            radioTuner.waitForExternalAdvance = true;
             radioTuner.StopRadio();
         }
     }
 
     void Start()
     {
-        RollNewTarget();
+        Debug.Log($"[MIDI Gra] Gra gotowa. Naciśnij {startPauseKey}, aby rozpocząć.");
     }
 
     void OnEnable()
@@ -111,12 +126,6 @@ public class RandomButton : MonoBehaviour
 
         _registeredDevices.Clear();
         StopBuzzes();
-
-        if (_nextRoundCoroutine != null)
-        {
-            StopCoroutine(_nextRoundCoroutine);
-            _nextRoundCoroutine = null;
-        }
     }
 
     void OnDestroy()
@@ -127,9 +136,25 @@ public class RandomButton : MonoBehaviour
 
     void Update()
     {
-        if (!_isPlayingBuzzes) return;
+        HandleStartPauseInput();
+
+        if (!_gameStarted || _isPaused) return;
 
         float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+
+        if (_waitingForNextRound)
+        {
+            _nextRoundTimer -= dt;
+            if (_nextRoundTimer <= 0f)
+            {
+                _waitingForNextRound = false;
+                RollNewTarget(advanceRadioLevel: true);
+            }
+            return;
+        }
+
+        if (!_isPlayingBuzzes) return;
+
         _buzzTimer -= dt;
 
         if (_buzzTimer <= 0f)
@@ -140,13 +165,9 @@ public class RandomButton : MonoBehaviour
                 _remainingBuzzes--;
 
                 if (_remainingBuzzes > 0)
-                {
                     _buzzTimer = buzzDuration + pauseBetweenBuzzes;
-                }
                 else
-                {
                     _buzzTimer = buzzDuration + delayAfterLastBuzz;
-                }
             }
             else
             {
@@ -155,8 +176,76 @@ public class RandomButton : MonoBehaviour
         }
     }
 
+    private void HandleStartPauseInput()
+    {
+        var kb = Keyboard.current;
+        if (kb == null) return;
+
+        bool pressed = kb[startPauseKey].wasPressedThisFrame;
+        if (!pressed && startPauseKey == Key.Enter && alsoAllowNumpadEnter)
+            pressed = kb.numpadEnterKey.wasPressedThisFrame;
+
+        if (pressed)
+            ToggleStartPause();
+    }
+
+    public void ToggleStartPause()
+    {
+        if (!_gameStarted)
+            StartGame();
+        else if (_isPaused)
+            ResumeGame();
+        else
+            PauseGame();
+    }
+
+    public void StartGame()
+    {
+        _gameStarted = true;
+        _isPaused = false;
+        Debug.Log("[MIDI Gra] Gra rozpoczęta!");
+        onGameStarted?.Invoke();
+
+        RollNewTarget(advanceRadioLevel: false);
+    }
+
+    public void PauseGame()
+    {
+        if (!_gameStarted || _isPaused) return;
+        _isPaused = true;
+
+        if (audioSource != null && audioSource.isPlaying)
+            audioSource.Pause();
+
+        if (radioTuner != null)
+            radioTuner.PauseRadio();
+
+        Debug.Log("[MIDI Gra] PAUZA. Naciśnij Enter, aby wznowić.");
+        onGamePaused?.Invoke();
+    }
+
+    public void ResumeGame()
+    {
+        if (!_gameStarted || !_isPaused) return;
+        _isPaused = false;
+
+        if (audioSource != null)
+            audioSource.UnPause();
+
+        if (radioTuner != null && !_isPlayingBuzzes && !_waitingForNextRound)
+            radioTuner.ResumeRadio();
+
+        Debug.Log("[MIDI Gra] WZNOWIONO GRĘ.");
+        onGameResumed?.Invoke();
+    }
+
     [ContextMenu("Losuj nowy przycisk")]
     public void RollNewTarget()
+    {
+        RollNewTarget(advanceRadioLevel: false);
+    }
+
+    private void RollNewTarget(bool advanceRadioLevel)
     {
         if (padNoteNumbers == null || padNoteNumbers.Length == 0)
         {
@@ -164,14 +253,12 @@ public class RandomButton : MonoBehaviour
             return;
         }
 
-        if (_nextRoundCoroutine != null)
-        {
-            StopCoroutine(_nextRoundCoroutine);
-            _nextRoundCoroutine = null;
-        }
-
         StopBuzzes();
+        _waitingForNextRound = false;
         _roundCompleted = false;
+
+        if (radioTuner != null)
+            radioTuner.PrepareNewStation(advanceRadioLevel);
 
         int randomIndex = Random.Range(0, padNoteNumbers.Length);
         targetButtonNumber = randomIndex + 1;
@@ -191,7 +278,7 @@ public class RandomButton : MonoBehaviour
         if (targetButtonNumber <= 0) return;
 
         if (stopRadioDuringBuzzes && radioTuner != null)
-            radioTuner.StopRadio();
+            radioTuner.PauseRadio();
 
         EnsureBuzzClip();
         _remainingBuzzes = targetButtonNumber;
@@ -293,11 +380,22 @@ public class RandomButton : MonoBehaviour
         if (logMidiNotes)
             Debug.Log($"[MIDI PAD] Wciśnięto nutę: {note.noteNumber} ({note.shortDisplayName})");
 
-        if (_roundCompleted) return;
-        if (blockInputDuringBuzzes && _isPlayingBuzzes) return;
+        if (!_gameStarted || _isPaused || _roundCompleted || _waitingForNextRound) return;
 
         int pressedIndex = System.Array.IndexOf(padNoteNumbers, note.noteNumber);
         if (pressedIndex == -1) return;
+
+        // Blokada przycisków dopóki gracz nie ustawi obu pokręteł w RadioTuner
+        if (requireRadioTunedToPressButton && radioTuner != null && !radioTuner.IsStationLocked)
+        {
+            Debug.Log("[MIDI Gra] Przyciski zablokowane! Najpierw dostrój oba pokrętła w RadioTuner.");
+
+            if (audioSource != null && lockedClip != null)
+                audioSource.PlayOneShot(lockedClip);
+
+            onLockedButtonPressed?.Invoke();
+            return;
+        }
 
         int pressedButtonNumber = pressedIndex + 1;
 
@@ -328,7 +426,10 @@ public class RandomButton : MonoBehaviour
         onVictory?.Invoke();
 
         if (autoRollNextTarget)
-            _nextRoundCoroutine = StartCoroutine(NextRoundRoutine());
+        {
+            _waitingForNextRound = true;
+            _nextRoundTimer = delayBeforeNextTarget;
+        }
     }
 
     private void HandleWrongButton(int pressedButtonNumber)
@@ -339,13 +440,6 @@ public class RandomButton : MonoBehaviour
             audioSource.PlayOneShot(wrongClip);
 
         onWrongButton?.Invoke();
-    }
-
-    private IEnumerator NextRoundRoutine()
-    {
-        yield return new WaitForSecondsRealtime(delayBeforeNextTarget);
-        _nextRoundCoroutine = null;
-        RollNewTarget();
     }
 
     private void OnDeviceChange(InputDevice device, InputDeviceChange change)
