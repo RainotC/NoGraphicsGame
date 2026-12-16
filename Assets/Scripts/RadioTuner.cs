@@ -5,24 +5,13 @@ using UnityEngine.InputSystem;
 using Minis;
 using UnityEngine.Serialization;
 
-/// <summary>
-/// Gra "stare radio": dwoma pokrętłami szukamy ukrytej stacji.
-///
-///  Pokrętło 1 – CZĘSTOTLIWOŚĆ: decyduje, czy stację w ogóle słychać (szum vs. sygnał).
-///               W pobliżu stacji słychać gwizd interferencji – im bliżej, tym niższy.
-///  Pokrętło 2 – PRZESTER: daleko od celu stacja jest przesterowana i "pokruszona",
-///               na celu gra czysto.
-///
-/// Gdy oba pokrętła są wystarczająco blisko celu przez `lockHoldTime` sekund,
-/// stacja zostaje "złapana", gra odtwarza sygnał sukcesu i losuje kolejną stację
-/// (z coraz mniejszą tolerancją).
-///
-/// Bez MIDI: strzałki ←/→ = częstotliwość, ↓/↑ = przester, Spacja/N = nowa stacja,
-/// Gra jest wyłącznie dźwiękowa – nic nie jest rysowane na ekranie.
-/// </summary>
 [RequireComponent(typeof(AudioSource))]
 public class RadioTuner : MonoBehaviour
 {
+    [Header("Integracja z innym skryptem (kolejność startu)")]
+    [Tooltip("Jeśli zaznaczone, radio nie uruchomi się samo w Start() – poczeka na wywołanie StartRadio().")]
+    public bool waitForExternalStart = true;
+
     [Header("MIDI – pokrętła")]
     [Tooltip("Numer CC pokrętła częstotliwości. -1 = tryb nauki (pierwsze ruszone pokrętło).")]
     public int frequencyCC = -1;
@@ -37,8 +26,8 @@ public class RadioTuner : MonoBehaviour
     [Tooltip("Ile zmienia się pozycja za jeden 'klik' enkodera (tylko tryb względny).")]
     public float relativeStep = 0.004f;
 
-    [Tooltip("Pad (dowolna nuta) = pomiń stację i wylosuj nową.")]
-    public bool padSkipsStation = true;
+    [Tooltip("Pad (dowolna nuta) = pomiń stację i wylosuj nową. Wyłączone domyślnie, żeby nie kolidować z grą na padach 1-8.")]
+    public bool padSkipsStation = false;
 
     [Header("Klawiatura (test bez MIDI)")]
     [Tooltip("Zmiana pozycji pokrętła na sekundę przy trzymaniu strzałki.")]
@@ -85,6 +74,8 @@ public class RadioTuner : MonoBehaviour
     int _level = 1;
     bool _celebrating;
     bool _warnedNoKeyboard;
+    bool _isActive;
+    bool _hasStartedOnce;
     AudioSource _source;
     readonly HashSet<MidiDevice> _devices = new HashSet<MidiDevice>();
 
@@ -126,7 +117,8 @@ public class RadioTuner : MonoBehaviour
 
     void Start()
     {
-        NewStation();
+        if (!waitForExternalStart)
+            StartRadio();
     }
 
     void OnEnable()
@@ -144,6 +136,35 @@ public class RadioTuner : MonoBehaviour
         InputSystem.onDeviceChange -= OnDeviceChange;
         foreach (var m in _devices) Unregister(m);
         _devices.Clear();
+    }
+
+    // =====================================================================
+    // Sterowanie startem/zatrzymaniem z zewnątrz
+    // =====================================================================
+
+    public void StartRadio()
+    {
+        _isActive = true;
+
+        if (!_hasStartedOnce)
+        {
+            _hasStartedOnce = true;
+            NewStation();
+        }
+        else if (_source != null && !_source.isPlaying)
+        {
+            _source.Play();
+        }
+    }
+
+    public void StopRadio()
+    {
+        _isActive = false;
+        _celebrating = false;
+        StopAllCoroutines();
+
+        if (_source != null && _source.isPlaying)
+            _source.Stop();
     }
 
     // =====================================================================
@@ -203,6 +224,8 @@ public class RadioTuner : MonoBehaviour
 
     void OnNoteOn(MidiNoteControl note, float velocity)
     {
+        if (!_isActive) return;
+
         if (padSkipsStation && !_celebrating)
         {
             Debug.Log("[Radio] Pominięto stację.");
@@ -216,42 +239,36 @@ public class RadioTuner : MonoBehaviour
 
     void Update()
     {
+        if (!_isActive) return;
+
         HandleKeyboard();
 
         float dA = Mathf.Abs(_knobA - _targetA);
         float dB = Mathf.Abs(_knobB - _targetB);
 
-        // Obecność stacji (pokrętło częstotliwości) i czystość (przester), 0..1 z gładkim kształtem.
         float presence = SmoothStep01(1f - dA / frequencyWidth);
         float clarity = SmoothStep01(1f - dB / distortionWidth);
         float quality = presence * clarity;
 
-        // Słaby "przeciek" stacji słychać już z daleka (2,5× szerokość pasma).
         float bleed = SmoothStep01(1f - dA / (frequencyWidth * 2.5f));
         _tStation = Mathf.Max(presence * Mathf.Lerp(0.35f, 1f, clarity), bleed * 0.12f);
 
         _tNoise = Mathf.Lerp(0.9f, 0.04f, Mathf.Lerp(presence * 0.6f, 1f, quality));
-
-        // Barwa szumu "ciepło-zimno": daleko od stacji ostry syk, bliżej coraz głuchszy szum.
         _tNoiseColor = Mathf.Lerp(0.06f, 0.7f, Mathf.Clamp01(dA / 0.5f));
 
-        // Kręcenie pokrętłem = trzeszczenie (słychać od razu, że coś się dzieje).
         float dt = Mathf.Max(Time.deltaTime, 0.0001f);
         float knobSpeed = (Mathf.Abs(_knobA - _prevKnobA) + Mathf.Abs(_knobB - _prevKnobB)) / dt;
         _prevKnobA = _knobA;
         _prevKnobB = _knobB;
         _tMove = Mathf.Clamp01(knobSpeed * 6f);
 
-        // Przester: 0 = czysto (na celu), 1 = maksymalnie zniekształcone.
         _tDist = 1f - clarity;
 
-        // Gwizd interferencji: słychać go w paśmie stacji, wysokość zależy od odstrojenia.
         float tol = CurrentTolerance();
         bool inBand = dA < frequencyWidth;
         _tWhistleFreq = Mathf.Lerp(60f, 2500f, Mathf.Clamp01(dA / frequencyWidth));
         _tWhistleAmp = inBand && dA > tol ? 0.06f * presence * (1f - presence) * 4f : 0f;
 
-        // Sprawdzenie dostrojenia
         if (!_celebrating)
         {
             if (dA < tol && dB < tol * 2f)
@@ -279,7 +296,7 @@ public class RadioTuner : MonoBehaviour
         if (kb.anyKey.wasPressedThisFrame) Debug.Log("[Radio] Klawiatura działa – wciśnięto klawisz.");
 
         float step = keyboardSpeed * Time.deltaTime;
-        if (kb.shiftKey.isPressed) step *= 0.2f; // precyzyjnie
+        if (kb.shiftKey.isPressed) step *= 0.2f;
 
         if (kb.rightArrowKey.isPressed) _knobA = Mathf.Clamp01(_knobA + step);
         if (kb.leftArrowKey.isPressed) _knobA = Mathf.Clamp01(_knobA - step);
@@ -313,7 +330,7 @@ public class RadioTuner : MonoBehaviour
         return Mathf.Max(minLockTolerance, lockTolerance * Mathf.Pow(toleranceShrinkPerLevel, _level - 1));
     }
 
-    void NewStation()
+    public void NewStation()
     {
         _holdTimer = 0f;
         _targetA = RandomAwayFrom(_knobA, 0.3f);
@@ -356,7 +373,7 @@ public class RadioTuner : MonoBehaviour
 
     static Station GenerateStation()
     {
-        int[] scale = { 0, 2, 4, 7, 9, 12, 14, 16 };       // pentatonika
+        int[] scale = { 0, 2, 4, 7, 9, 12, 14, 16 };
         float[] roots = { 110f, 123.47f, 130.81f, 146.83f, 164.81f };
         int[] bassDegrees = { 0, 5, 7, 9, -3, -5 };
 
@@ -391,10 +408,10 @@ public class RadioTuner : MonoBehaviour
         if (_sampleRate == 0) return;
 
         float sr = _sampleRate;
-        const float smooth = 0.0015f;   // wygładzanie parametrów (brak trzasków przy kręceniu)
+        const float smooth = 0.0015f;
         float hpCoef = 1f - Mathf.Exp(-2f * Mathf.PI * 250f / sr);
         float lpCoef = 1f - Mathf.Exp(-2f * Mathf.PI * 6000f / sr);
-        float crackleProb = 6f / sr;    // ~6 trzasków na sekundę
+        float crackleProb = 6f / sr;
 
         var st = _station;
         bool useClip = _useClip;
@@ -410,7 +427,6 @@ public class RadioTuner : MonoBehaviour
             _sNoiseColor += (_tNoiseColor - _sNoiseColor) * smooth;
             _sMove += (_tMove - _sMove) * smooth * 4f;
 
-            // --- sygnał stacji ---
             float signal;
             if (useClip)
             {
@@ -423,25 +439,20 @@ public class RadioTuner : MonoBehaviour
                 signal = st != null ? SynthStation(st, sr) : 0f;
             }
 
-            // "radiowe" pasmo: stały dolnoprzepustowy + górnoprzepustowy
             _lp1 += (signal - _lp1) * lpCoef;
             _lp2 += (_lp1 - _lp2) * lpCoef;
             _hp += (_lp2 - _hp) * hpCoef;
             signal = _lp2 - _hp;
 
-            // --- przester ---
             signal = Distort(signal, _sDist);
 
-            // --- szum eteru ---
             float white = (float)(_rng.NextDouble() * 2.0 - 1.0);
             _noiseLp += (white - _noiseLp) * _sNoiseColor;
-            // trzaski: tło + dużo więcej, gdy kręcimy pokrętłem
             if (_rng.NextDouble() < crackleProb + _sMove * 250f / sr)
                 _crackle = (float)(_rng.NextDouble() * 2.0 - 1.0) * (0.5f + _sMove);
             _crackle *= 0.97f;
             float noise = (_noiseLp * 0.7f + white * 0.15f * _sNoiseColor) * _sNoise + _crackle * 0.5f * Mathf.Max(_sNoise, _sMove * 0.5f);
 
-            // --- gwizd interferencji ---
             _whistlePhase += _sWhistleFreq / sr;
             if (_whistlePhase > 1f) _whistlePhase -= 1f;
             float whistle = Mathf.Sin(2f * Mathf.PI * _whistlePhase) * _sWhistleAmp;
@@ -453,20 +464,16 @@ public class RadioTuner : MonoBehaviour
         }
     }
 
-    // d = 0 → czysto, d = 1 → mocny overdrive + obcięcie bitów + obniżenie próbkowania
     float Distort(float x, float d)
     {
         if (d < 0.001f) return x;
 
-        // overdrive (miękkie obcinanie)
         float drive = 1f + d * d * 40f;
         x = (float)System.Math.Tanh(x * drive) * Mathf.Lerp(1f, 0.35f, d);
 
-        // obcięcie bitów (bitcrush)
         float levels = Mathf.Pow(2f, Mathf.Lerp(16f, 2.5f, d));
         x = Mathf.Round(x * levels) / levels;
 
-        // obniżenie częstotliwości próbkowania (sample & hold)
         int holdLen = 1 + (int)(d * d * 14f);
         if (++_holdCounter >= holdLen) { _holdCounter = 0; _heldSample = x; }
         return _heldSample;
@@ -475,7 +482,7 @@ public class RadioTuner : MonoBehaviour
     float SynthStation(Station st, float sr)
     {
         double t = _synthSample++ / (double)sr;
-        double stepLen = 60.0 / st.bpm / 2.0;   // ósemki
+        double stepLen = 60.0 / st.bpm / 2.0;
         long stepAbs = (long)(t / stepLen);
         float local = (float)(t - stepAbs * stepLen);
 
@@ -503,8 +510,8 @@ public class RadioTuner : MonoBehaviour
     {
         switch (wave)
         {
-            case 1: return 4f * Mathf.Abs(phase - 0.5f) - 1f;                               // trójkąt
-            case 2: return (float)System.Math.Tanh(3.0 * Mathf.Sin(2f * Mathf.PI * phase)) * 0.7f; // miękki prostokąt
+            case 1: return 4f * Mathf.Abs(phase - 0.5f) - 1f;
+            case 2: return (float)System.Math.Tanh(3.0 * Mathf.Sin(2f * Mathf.PI * phase)) * 0.7f;
             default: return Mathf.Sin(2f * Mathf.PI * phase);
         }
     }
