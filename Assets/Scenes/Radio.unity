@@ -153,7 +153,8 @@ MonoBehaviour:
   distortionCC: -1
   relativeEncoders: 0
   relativeStep: 0.004
-  padSkipsStation: 1
+  answerNotes: 2400000025000000260000002700000028000000290000002a0000002b000000
+  answerCCs: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
   keyboardSpeed: 0.12
   frequencyWidth: 0.15
   distortionWidth: 0.4
@@ -162,9 +163,15 @@ MonoBehaviour:
   toleranceShrinkPerLevel: 0.85
   lockHoldTime: 1.5
   celebrateTime: 4
+  minBeeps: 1
+  maxBeeps: 8
+  beepInterval: 0.45
+  beepPitch: 1000
+  newRoundOnWrong: 1
   masterVolume: 0.6
   stationClips: []
-  logTarget: 0
+  logTarget: 1
+  logAnswer: 1
 --- !u!82 &531185477
 AudioSource:
   m_ObjectHideFlags: 0
