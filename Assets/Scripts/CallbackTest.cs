@@ -1,126 +1,89 @@
-using UnityEngine;
 using System.Collections.Generic;
+using UnityEngine;
 using UnityEngine.InputSystem;
-using UnityEngine.InputSystem.Controls;
-using UnityEngine.UIElements;
+using Minis;
 
-sealed public class CallbackTest : MonoBehaviour
+public class CallbackTest : MonoBehaviour
 {
-    #region Callback implementation
+    private readonly HashSet<MidiDevice> _registeredDevices = new HashSet<MidiDevice>();
 
-    void OnDeviceChange(InputDevice device, InputDeviceChange change)
-    {
-        var midiDevice = device as Minis.MidiDevice;
-        if (midiDevice == null) return;
-
-        AddLog($"MIDI Device {change} ({device.description.product})");
-
-        DisconnectAllDevices();
-        ConnectAllDevices();
-    }
-
-    void OnWillNoteOn(Minis.MidiNoteControl note, float velocity)
-      => AddLog($"Ch.{note.channel,-2} " +
-                $"{note.shortDisplayName,3} ({note.noteNumber:000}) " +
-                $"Note On  {velocity * 100,3:0}%");
-
-    void OnWillNoteOff(Minis.MidiNoteControl note)
-      => AddLog($"Ch.{note.channel,-2} " +
-                $"{note.shortDisplayName,3} ({note.noteNumber:000}) " +
-                 "Note Off");
-
-    void OnWillAftertouch(Minis.MidiNoteControl note, float pressure)
-      => AddLog($"Ch.{note.channel,-2} " +
-                $"{note.shortDisplayName,3} ({note.noteNumber:000}) " +
-                $"Pressure {pressure * 100,3:0}%");
-
-    void OnWillControlChange(Minis.MidiValueControl cc, float value)
-      => AddLog($"Ch.{cc.channel,-2} " +
-                $"CC ({cc.controlNumber:000}) {value * 100,3:0}%");
-
-    void OnWillChannelPressure(AxisControl axis, float value)
-      => AddLog($"Ch.{((Minis.MidiDevice)axis.device).channel,-2} " +
-                $"Pressure {value * 100,3:0}%");
-
-    void OnWillPitchBend(AxisControl axis, float value)
-      => AddLog($"Ch.{((Minis.MidiDevice)axis.device).channel,-2} " +
-                $"PitchBend {value * 100,3:0}%");
-
-    #endregion
-
-    #region Device detection
-
-    List<Minis.MidiDevice> _devices = new();
-
-    void ConnectAllDevices()
-    {
-        foreach (var device in InputSystem.devices)
-        {
-            var midiDevice = device as Minis.MidiDevice;
-            if (midiDevice == null) continue;
-
-            midiDevice.onWillNoteOn += OnWillNoteOn;
-            midiDevice.onWillNoteOff += OnWillNoteOff;
-            midiDevice.onWillAftertouch += OnWillAftertouch;
-            midiDevice.onWillControlChange += OnWillControlChange;
-            midiDevice.onWillChannelPressure += OnWillChannelPressure;
-            midiDevice.onWillPitchBend += OnWillPitchBend;
-
-            _devices.Add(midiDevice);
-        }
-    }
-
-    void DisconnectAllDevices()
-    {
-        foreach (var midiDevice in _devices)
-        {
-            midiDevice.onWillNoteOn -= OnWillNoteOn;
-            midiDevice.onWillNoteOff -= OnWillNoteOff;
-            midiDevice.onWillAftertouch -= OnWillAftertouch;
-            midiDevice.onWillControlChange -= OnWillControlChange;
-            midiDevice.onWillChannelPressure -= OnWillChannelPressure;
-            midiDevice.onWillPitchBend -= OnWillPitchBend;
-        }
-        _devices.Clear();
-    }
-
-    #endregion
-
-    #region Logging
-
-    Queue<string> _logLines = new();
-
-    string LogText
-      => string.Join("\n", _logLines);
-
-    Label UIInfoLabel
-      => GetComponent<UIDocument>().rootVisualElement.Q<Label>("event-label");
-
-    void AddLog(string line)
-    {
-        _logLines.Enqueue(line);
-        string temp;
-        while (_logLines.Count > 100) _logLines.TryDequeue(out temp);
-    }
-
-    #endregion
-
-    #region MonoBehaviour implementation
-
-    void Start()
+    void OnEnable()
     {
         InputSystem.onDeviceChange += OnDeviceChange;
-        ConnectAllDevices();
+
+        // Sprawdź urządzenia MIDI, które były już podłączone przed startem gry
+        foreach (var device in InputSystem.devices)
+        {
+            if (device is MidiDevice midiDevice)
+                RegisterDevice(midiDevice);
+        }
+
+        if (_registeredDevices.Count == 0)
+            Debug.LogWarning("[MIDI] Nie wykryto jeszcze żadnego urządzenia MIDI. Upewnij się, że kontroler jest podłączony i żaden DAW go nie blokuje.");
     }
 
-    void OnDestroy()
+    void OnDisable()
     {
-        DisconnectAllDevices();
         InputSystem.onDeviceChange -= OnDeviceChange;
+
+        foreach (var midiDevice in _registeredDevices)
+        {
+            UnregisterDevice(midiDevice);
+        }
+        _registeredDevices.Clear();
     }
 
-    void Update()
-      => UIInfoLabel.text = LogText;
+    private void OnDeviceChange(InputDevice device, InputDeviceChange change)
+    {
+        if (device is not MidiDevice midiDevice) return;
 
-    #endregion
+        if (change == InputDeviceChange.Added)
+        {
+            RegisterDevice(midiDevice);
+        }
+        else if (change == InputDeviceChange.Removed)
+        {
+            UnregisterDevice(midiDevice);
+            _registeredDevices.Remove(midiDevice);
+            Debug.Log($"[MIDI] Odłączono urządzenie: {midiDevice.displayName}");
+        }
+    }
+
+    private void RegisterDevice(MidiDevice midiDevice)
+    {
+        if (!_registeredDevices.Add(midiDevice)) return;
+
+        midiDevice.onWillNoteOn += OnWillNoteOn;
+        midiDevice.onWillNoteOff += OnWillNoteOff;
+        midiDevice.onWillControlChange += OnWillControlChange;
+
+        Debug.Log($"[MIDI] Podłączono urządzenie: {midiDevice.displayName} (Kanał: {midiDevice.channel})");
+    }
+
+    private void UnregisterDevice(MidiDevice midiDevice)
+    {
+        if (midiDevice == null) return;
+
+        midiDevice.onWillNoteOn -= OnWillNoteOn;
+        midiDevice.onWillNoteOff -= OnWillNoteOff;
+        midiDevice.onWillControlChange -= OnWillControlChange;
+    }
+
+    // Pady (wciśnięcie)
+    private void OnWillNoteOn(MidiNoteControl note, float velocity)
+    {
+        Debug.Log($"[PAD ON] Numer nuty: {note.noteNumber} ({note.shortDisplayName}) | Siła (velocity): {velocity:F2}");
+    }
+
+    // Pady (puszczenie)
+    private void OnWillNoteOff(MidiNoteControl note)
+    {
+        Debug.Log($"[PAD OFF] Numer nuty: {note.noteNumber} ({note.shortDisplayName})");
+    }
+
+    // Pokrętła (Control Change / CC)
+    private void OnWillControlChange(MidiValueControl cc, float value)
+    {
+        Debug.Log($"[POKRĘTŁO CC] Numer CC: {cc.controlNumber} | Wartość: {value:F2}");
+    }
 }
